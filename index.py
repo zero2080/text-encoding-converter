@@ -825,8 +825,284 @@ class EncodingConverter:
         # 레지스트리 저장
         self._save_backup_registry(registry)
         
-        print(f"✅ {deleted_count}개 백업 파일을 정리했습니다.")
-        self.logger.info(f"백업 정리 완료: {deleted_count}개 파일 삭제")
+    def remove_backup_files(self, directory_path: str = None, 
+                           target_file: str = None, remove_all: bool = False) -> None:
+        """
+        백업 파일을 제거합니다.
+        
+        Args:
+            directory_path (str): 제거할 디렉토리의 백업들
+            target_file (str): 특정 파일의 백업만 제거
+            remove_all (bool): 모든 백업 파일 제거
+        """
+        self.logger.info("백업 파일 제거 시작")
+        registry = self._load_backup_registry()
+        
+        if not registry:
+            print("제거할 백업 파일이 없습니다.")
+            self.logger.info("제거할 백업 파일 없음")
+            return
+        
+        # 제거 대상 파일 필터링
+        candidates = {}
+        
+        if target_file:
+            # 특정 파일의 백업 제거
+            abs_target = os.path.abspath(target_file)
+            for orig_file, backup_info in registry.items():
+                if os.path.abspath(orig_file) == abs_target:
+                    candidates[orig_file] = backup_info
+        elif directory_path:
+            # 디렉토리 내 백업들 제거
+            abs_dir = os.path.abspath(directory_path)
+            for orig_file, backup_info in registry.items():
+                if os.path.abspath(orig_file).startswith(abs_dir):
+                    candidates[orig_file] = backup_info
+        elif remove_all:
+            # 모든 백업 파일 제거
+            candidates = registry.copy()
+        
+        if not candidates:
+            print("제거할 백업 파일을 찾을 수 없습니다.")
+            self.logger.info("제거 대상 파일 없음")
+            return
+        
+        # 제거 가능한 파일 목록 표시
+        valid_candidates = {}
+        print(f"\n🗑️  제거 가능한 백업 파일 목록:")
+        print(f"{'='*60}")
+        
+        total_size = 0
+        for i, (orig_file, backup_info) in enumerate(candidates.items(), 1):
+            backup_file = backup_info['backup_file']
+            backup_time = backup_info.get('backup_time', '알 수 없음')
+            original_encoding = backup_info.get('original_encoding', '알 수 없음')
+            file_size = backup_info.get('file_size', 0)
+            
+            # 백업 파일 존재 확인
+            if os.path.exists(backup_file):
+                actual_size = os.path.getsize(backup_file)
+                valid_candidates[str(i)] = (orig_file, backup_info)
+                total_size += actual_size
+                
+                print(f"{i:2d}. {orig_file}")
+                print(f"    백업파일: {backup_file}")
+                print(f"    백업시간: {backup_time}")
+                print(f"    원본인코딩: {original_encoding}")
+                print(f"    파일크기: {actual_size:,} bytes")
+                print()
+            else:
+                self.logger.warning(f"백업 파일 없음 (레지스트리만 정리): {backup_file}")
+                # 파일이 없는 경우도 레지스트리에서 제거 대상에 포함
+                valid_candidates[str(i)] = (orig_file, backup_info)
+        
+        if not valid_candidates:
+            print("❌ 제거할 백업 파일이 없습니다.")
+            self.logger.error("제거할 백업 파일 없음")
+            return
+        
+        print(f"📊 총 {len(valid_candidates)}개 백업, 총 크기: {total_size:,} bytes ({total_size/1024/1024:.2f} MB)")
+        
+        # 사용자 선택
+        if not remove_all and not target_file:
+            print("\n제거할 백업을 선택하세요:")
+            print("a) 표시된 모든 백업 제거")
+            print("q) 취소")
+            print("숫자) 특정 백업만 제거")
+            
+            choice = input("\n선택: ").strip().lower()
+            
+            if choice == 'q':
+                print("제거를 취소했습니다.")
+                self.logger.info("사용자가 제거 취소")
+                return
+            elif choice == 'a':
+                selected_files = valid_candidates
+            elif choice in valid_candidates:
+                selected_files = {choice: valid_candidates[choice]}
+            else:
+                print("❌ 잘못된 선택입니다.")
+                return
+        else:
+            selected_files = valid_candidates
+        
+        # 최종 확인
+        if len(selected_files) > 1:
+            confirm_msg = f"⚠️  {len(selected_files)}개의 백업 파일을 영구 삭제하시겠습니까?"
+        else:
+            confirm_msg = "⚠️  이 백업 파일을 영구 삭제하시겠습니까?"
+            
+        print(f"\n{confirm_msg}")
+        print("※ 삭제된 백업은 복구할 수 없습니다!")
+        final_confirm = input("정말 삭제하시겠습니까? (DELETE 입력): ").strip()
+        
+        if final_confirm != 'DELETE':
+            print("제거를 취소했습니다.")
+            self.logger.info("사용자가 최종 확인에서 제거 취소")
+            return
+        
+        # 제거 실행
+        print(f"\n🗑️  백업 파일 제거 중...")
+        removed_count = 0
+        failed_removals = []
+        registry_updates = []
+        
+        for key, (orig_file, backup_info) in selected_files.items():
+            backup_file = backup_info['backup_file']
+            
+            try:
+                # 백업 파일 삭제 (존재하는 경우)
+                if os.path.exists(backup_file):
+                    os.remove(backup_file)
+                    print(f"✅ 삭제 완료: {backup_file}")
+                    self.logger.info(f"백업 파일 삭제: {backup_file}")
+                else:
+                    print(f"⚠️  파일 없음 (레지스트리만 정리): {backup_file}")
+                    self.logger.warning(f"백업 파일 없음, 레지스트리만 정리: {backup_file}")
+                
+                # 레지스트리에서 제거 예약
+                registry_updates.append(orig_file)
+                removed_count += 1
+                
+            except Exception as e:
+                error_msg = f"❌ 삭제 실패: {backup_file} - {e}"
+                print(error_msg)
+                self.logger.error(f"백업 파일 삭제 실패: {backup_file} - {e}")
+                failed_removals.append(backup_file)
+        
+        # 성공한 항목들을 레지스트리에서 제거
+        if registry_updates:
+            updated_registry = registry.copy()
+            for orig_file in registry_updates:
+                if orig_file in updated_registry:
+                    del updated_registry[orig_file]
+            
+            self._save_backup_registry(updated_registry)
+            self.logger.info(f"백업 레지스트리에서 {len(registry_updates)}개 항목 제거")
+        
+        # 결과 요약
+        print(f"\n{'='*50}")
+        print(f"🗑️  백업 제거 완료!")
+        print(f"✅ 제거 성공: {removed_count}개")
+        print(f"❌ 제거 실패: {len(failed_removals)}개")
+        
+        if failed_removals:
+            print(f"\n❌ 제거 실패한 파일들:")
+            for failed_file in failed_removals:
+                print(f"  - {failed_file}")
+        
+        self.logger.info(f"백업 제거 완료: 성공 {removed_count}개, 실패 {len(failed_removals)}개")
+    
+    def cleanup_all_backup_files(self) -> None:
+        """
+        모든 .backup 파일을 검색하여 정리합니다. (레지스트리에 없는 파일들도 포함)
+        """
+        self.logger.info("전체 백업 파일 검색 및 정리 시작")
+        
+        print("\n🔍 시스템 전체에서 .backup 파일 검색 중...")
+        
+        # 현재 디렉토리부터 시작해서 .backup 파일 검색
+        current_dir = Path.cwd()
+        backup_files = []
+        
+        try:
+            # 현재 디렉토리와 하위 디렉토리에서 .backup 파일 검색
+            for backup_file in current_dir.rglob("*.backup"):
+                if backup_file.is_file():
+                    backup_files.append(backup_file)
+        except Exception as e:
+            self.logger.error(f"백업 파일 검색 오류: {e}")
+            print(f"❌ 검색 오류: {e}")
+            return
+        
+        if not backup_files:
+            print("검색된 .backup 파일이 없습니다.")
+            self.logger.info("검색된 백업 파일 없음")
+            return
+        
+        # 레지스트리와 비교
+        registry = self._load_backup_registry()
+        registered_backups = {info['backup_file'] for info in registry.values()}
+        
+        # 분류
+        registered_files = []
+        orphaned_files = []
+        
+        for backup_file in backup_files:
+            if str(backup_file) in registered_backups:
+                registered_files.append(backup_file)
+            else:
+                orphaned_files.append(backup_file)
+        
+        print(f"\n📊 백업 파일 검색 결과:")
+        print(f"등록된 백업: {len(registered_files)}개")
+        print(f"미등록 백업: {len(orphaned_files)}개")
+        print(f"총 백업 파일: {len(backup_files)}개")
+        
+        if orphaned_files:
+            print(f"\n🚫 미등록 백업 파일들:")
+            total_orphaned_size = 0
+            for i, backup_file in enumerate(orphaned_files, 1):
+                size = backup_file.stat().st_size
+                modified = datetime.fromtimestamp(backup_file.stat().st_mtime)
+                total_orphaned_size += size
+                print(f"{i:2d}. {backup_file}")
+                print(f"    크기: {size:,} bytes")
+                print(f"    수정일: {modified.strftime('%Y-%m-%d %H:%M:%S')}")
+                print()
+            
+            print(f"미등록 백업 총 크기: {total_orphaned_size:,} bytes ({total_orphaned_size/1024/1024:.2f} MB)")
+            
+            # 미등록 백업 처리 옵션
+            print(f"\n미등록 백업 파일 처리:")
+            print("1. 모든 미등록 백업 삭제")
+            print("2. 미등록 백업을 레지스트리에 등록")
+            print("3. 아무것도 하지 않음")
+            
+            orphan_choice = input("선택하세요 (1-3): ").strip()
+            
+            if orphan_choice == '1':
+                confirm = input("⚠️  모든 미등록 백업을 삭제하시겠습니까? (DELETE 입력): ").strip()
+                if confirm == 'DELETE':
+                    deleted_count = 0
+                    for backup_file in orphaned_files:
+                        try:
+                            backup_file.unlink()
+                            deleted_count += 1
+                            self.logger.info(f"미등록 백업 삭제: {backup_file}")
+                        except Exception as e:
+                            self.logger.error(f"미등록 백업 삭제 실패: {backup_file} - {e}")
+                    
+                    print(f"✅ {deleted_count}개 미등록 백업을 삭제했습니다.")
+                    self.logger.info(f"미등록 백업 정리 완료: {deleted_count}개 삭제")
+                else:
+                    print("삭제를 취소했습니다.")
+            
+            elif orphan_choice == '2':
+                # 미등록 백업을 레지스트리에 등록 시도
+                registered_count = 0
+                for backup_file in orphaned_files:
+                    # .backup 확장자 제거하여 원본 파일 경로 추정
+                    original_file = str(backup_file)[:-7]  # .backup 제거
+                    if os.path.exists(original_file):
+                        try:
+                            # 백업 파일에서 인코딩 감지
+                            encoding, _ = self.fast_detect_encoding(str(backup_file))
+                            self._register_backup(original_file, str(backup_file), encoding or 'unknown')
+                            registered_count += 1
+                            self.logger.info(f"미등록 백업 등록: {backup_file}")
+                        except Exception as e:
+                            self.logger.error(f"미등록 백업 등록 실패: {backup_file} - {e}")
+                
+                print(f"✅ {registered_count}개 백업을 레지스트리에 등록했습니다.")
+                self.logger.info(f"미등록 백업 등록 완료: {registered_count}개")
+        
+        # 등록된 백업 파일들도 정리 옵션 제공
+        if registered_files:
+            print(f"\n📋 등록된 백업 파일 정리:")
+            cleanup_choice = input("등록된 백업도 정리하시겠습니까? (y/N): ").lower()
+            if cleanup_choice == 'y':
+                self.remove_backup_files(remove_all=True)
     
     def get_directory_stats(self, directory_path: str, file_extension: str = ".txt") -> dict:
         """
@@ -1021,11 +1297,13 @@ def main():
         print("6. 성능 설정 변경")
         print("7. 백업 파일에서 복구")
         print("8. 백업 파일 목록 보기")
-        print("9. 백업 파일 정리")
-        print("10. 로그 파일 보기")
-        print("11. 종료")
+        print("9. 백업 파일 제거")
+        print("10. 백업 파일 정리 (오래된 백업)")
+        print("11. 전체 백업 파일 정리 (.backup 파일 검색)")
+        print("12. 로그 파일 보기")
+        print("13. 종료")
         
-        choice = input("\n선택하세요 (1-11): ").strip()
+        choice = input("\n선택하세요 (1-13): ").strip()
         
         if choice == '1':
             file_path = input("파일 경로를 입력하세요: ").strip()
@@ -1178,7 +1456,30 @@ def main():
             converter.list_backup_files(directory_path)
         
         elif choice == '9':
-            print("\n🧹 백업 파일 정리")
+            print("\n🗑️  백업 파일 제거")
+            print("1. 특정 파일의 백업 제거")
+            print("2. 디렉토리 내 모든 백업 제거")
+            print("3. 전체 백업 제거")
+            
+            remove_choice = input("선택하세요 (1-3): ").strip()
+            
+            if remove_choice == '1':
+                file_path = input("백업을 제거할 파일 경로를 입력하세요: ").strip()
+                converter.remove_backup_files(target_file=file_path)
+            elif remove_choice == '2':
+                dir_path = input("백업을 제거할 디렉토리 경로를 입력하세요: ").strip()
+                converter.remove_backup_files(directory_path=dir_path)
+            elif remove_choice == '3':
+                confirm = input("⚠️  모든 백업 파일을 제거하시겠습니까? (y/N): ").lower()
+                if confirm == 'y':
+                    converter.remove_backup_files(remove_all=True)
+                else:
+                    print("제거를 취소했습니다.")
+            else:
+                print("잘못된 선택입니다.")
+        
+        elif choice == '10':
+            print("\n🧹 백업 파일 정리 (오래된 백업)")
             dir_input = input("정리할 디렉토리 (엔터: 전체): ").strip()
             directory_path = dir_input if dir_input else None
             
@@ -1191,7 +1492,16 @@ def main():
             
             converter.cleanup_backup_files(directory_path, older_than_days)
         
-        elif choice == '10':
+        elif choice == '11':
+            print("\n🔍 전체 백업 파일 정리")
+            print("시스템 전체에서 .backup 파일을 검색하여 정리합니다.")
+            confirm = input("계속하시겠습니까? (y/N): ").lower()
+            if confirm == 'y':
+                converter.cleanup_all_backup_files()
+            else:
+                print("정리를 취소했습니다.")
+        
+        elif choice == '12':
             print("\n📄 로그 파일 보기")
             log_files = list(converter.log_dir.glob("*.log"))
             
@@ -1228,7 +1538,7 @@ def main():
                 except Exception as e:
                     print(f"로그 읽기 오류: {e}")
                 
-        elif choice == '11':
+        elif choice == '13':
             print("프로그램을 종료합니다.")
             converter.logger.info("프로그램 종료")
             break
