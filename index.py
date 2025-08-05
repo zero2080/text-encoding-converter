@@ -2,48 +2,41 @@ import chardet
 import os
 import shutil
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional, Tuple, List
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+import time
+import threading
+from dataclasses import dataclass
+
+@dataclass
+class ConversionResult:
+    """변환 결과를 담는 데이터 클래스"""
+    file_path: str
+    success: bool
+    original_encoding: Optional[str] = None
+    confidence: float = 0.0
+    error_message: Optional[str] = None
+    processing_time: float = 0.0
+    file_size: int = 0
+
 
 class EncodingConverter:
     """텍스트 파일의 인코딩을 확인하고 UTF-8로 변환하는 클래스"""
     
-    def __init__(self):
+    def __init__(self, max_workers: Optional[int] = None):
         self.supported_encodings = [
             'utf-8', 'cp949', 'euc-kr', 'latin-1', 'ascii',
             'utf-16', 'utf-32', 'gb2312', 'big5', 'shift_jis'
         ]
-    
-    def detect_encoding(self, file_path: str) -> Tuple[Optional[str], float]:
-        """
-        파일의 인코딩을 감지합니다.
+        # CPU 코어 수의 75% 사용 (시스템 안정성 고려)
+        self.max_workers = max_workers or max(1, int(mp.cpu_count() * 0.75))
+        self.chunk_size = 8192  # 인코딩 감지용 청크 크기
+        self.large_file_threshold = 1024 * 1024  # 1MB 이상을 대용량 파일로 분류
         
-        Args:
-            file_path (str): 확인할 파일 경로
-            
-        Returns:
-            Tuple[Optional[str], float]: (인코딩명, 신뢰도)
+    def quick_utf8_check(self, file_path: str) -> bool:
         """
-        try:
-            with open(file_path, 'rb') as file:
-                # 파일 크기가 클 경우 일부만 읽어서 감지
-                raw_data = file.read(10000)  # 처음 10KB만 읽기
-                
-            result = chardet.detect(raw_data)
-            encoding = result.get('encoding')
-            confidence = result.get('confidence', 0.0)
-            
-            print(f"감지된 인코딩: {encoding}")
-            print(f"신뢰도: {confidence:.2%}")
-            
-            return encoding, confidence
-            
-        except Exception as e:
-            print(f"인코딩 감지 중 오류 발생: {e}")
-            return None, 0.0
-    
-    def is_utf8(self, file_path: str) -> bool:
-        """
-        파일이 이미 UTF-8인지 확인합니다.
+        빠른 UTF-8 검사 (파일 시작 부분만 확인)
         
         Args:
             file_path (str): 확인할 파일 경로
@@ -52,14 +45,88 @@ class EncodingConverter:
             bool: UTF-8 여부
         """
         try:
-            with open(file_path, 'r', encoding='utf-8') as file:
-                file.read()
-            return True
-        except UnicodeDecodeError:
+            with open(file_path, 'rb') as file:
+                # 처음 4KB만 읽어서 UTF-8 검사
+                chunk = file.read(4096)
+                if not chunk:
+                    return True  # 빈 파일은 UTF-8로 간주
+                
+                # UTF-8 디코딩 시도
+                chunk.decode('utf-8')
+                return True
+        except (UnicodeDecodeError, OSError):
             return False
+    
+    def fast_detect_encoding(self, file_path: str) -> Tuple[Optional[str], float]:
+        """
+        최적화된 빠른 인코딩 감지
+        
+        Args:
+            file_path (str): 확인할 파일 경로
+            
+        Returns:
+            Tuple[Optional[str], float]: (인코딩명, 신뢰도)
+        """
+        try:
+            file_size = os.path.getsize(file_path)
+            
+            # 파일 크기에 따른 샘플링 전략
+            if file_size <= self.chunk_size:
+                # 작은 파일: 전체 읽기
+                with open(file_path, 'rb') as file:
+                    sample_data = file.read()
+            elif file_size <= self.large_file_threshold:
+                # 중간 파일: 처음 8KB 읽기
+                with open(file_path, 'rb') as file:
+                    sample_data = file.read(self.chunk_size)
+            else:
+                # 큰 파일: 처음, 중간, 끝에서 샘플링
+                with open(file_path, 'rb') as file:
+                    start = file.read(self.chunk_size // 3)
+                    file.seek(file_size // 2)
+                    middle = file.read(self.chunk_size // 3)
+                    file.seek(-self.chunk_size // 3, 2)
+                    end = file.read(self.chunk_size // 3)
+                    sample_data = start + middle + end
+            
+            if not sample_data:
+                return 'utf-8', 1.0  # 빈 파일
+                
+            result = chardet.detect(sample_data)
+            encoding = result.get('encoding')
+            confidence = result.get('confidence', 0.0)
+            
+            return encoding, confidence
+            
         except Exception as e:
-            print(f"UTF-8 확인 중 오류 발생: {e}")
-            return False
+            return None, 0.0
+    
+    def detect_encoding(self, file_path: str) -> Tuple[Optional[str], float]:
+        """
+        파일의 인코딩을 감지합니다. (기존 호환성을 위해 유지)
+        
+        Args:
+            file_path (str): 확인할 파일 경로
+            
+        Returns:
+            Tuple[Optional[str], float]: (인코딩명, 신뢰도)
+        """
+        encoding, confidence = self.fast_detect_encoding(file_path)
+        print(f"감지된 인코딩: {encoding}")
+        print(f"신뢰도: {confidence:.2%}")
+        return encoding, confidence
+    
+    def is_utf8(self, file_path: str) -> bool:
+        """
+        파일이 이미 UTF-8인지 확인합니다. (기존 호환성을 위해 유지)
+        
+        Args:
+            file_path (str): 확인할 파일 경로
+            
+        Returns:
+            bool: UTF-8 여부
+        """
+        return self.quick_utf8_check(file_path)
     
     def convert_to_utf8(self, input_path: str, output_path: Optional[str] = None, 
                        backup: bool = True, force_convert: bool = False) -> bool:
@@ -131,7 +198,7 @@ class EncodingConverter:
     
     def batch_convert(self, directory_path: str, file_extension: str = ".txt", 
                      recursive: bool = False, max_depth: int = 10, 
-                     force_convert: bool = False) -> None:
+                     force_convert: bool = False, use_multiprocessing: bool = True) -> None:
         """
         디렉토리 내의 모든 텍스트 파일을 UTF-8로 일괄 변환합니다.
         
@@ -141,12 +208,15 @@ class EncodingConverter:
             recursive (bool): 하위 디렉토리까지 재귀 탐색 여부
             max_depth (int): 최대 탐색 깊이 (재귀 시에만 적용)
             force_convert (bool): 신뢰도와 상관없이 강제 변환 여부
+            use_multiprocessing (bool): 멀티프로세싱 사용 여부
         """
         directory = Path(directory_path)
         
         if not directory.exists():
             print(f"디렉토리를 찾을 수 없습니다: {directory_path}")
             return
+        
+        start_time = time.time()
         
         # 파일 검색 (재귀 또는 비재귀)
         if recursive:
@@ -164,9 +234,10 @@ class EncodingConverter:
         # 파일 목록 및 디렉토리 구조 표시
         self._display_file_structure(files, directory, recursive)
         
-        # 변환 모드 표시
+        # 변환 모드 및 성능 설정 표시
         mode_text = "🚀 강제 변환 모드" if force_convert else "🔍 일반 변환 모드"
-        print(f"\n{mode_text}")
+        processing_text = f"⚡ 멀티프로세싱 ({self.max_workers}개 프로세스)" if use_multiprocessing else "🔄 순차 처리"
+        print(f"\n{mode_text} | {processing_text}")
         if force_convert:
             print("※ 인코딩 신뢰도와 상관없이 모든 파일을 변환합니다.")
         
@@ -177,30 +248,112 @@ class EncodingConverter:
             print("변환을 취소했습니다.")
             return
         
-        # 일괄 변환 실행
-        success_count = 0
-        failed_files = []
+        # 변환 실행 (멀티프로세싱 또는 순차 처리)
+        print(f"\n{'='*60}")
+        print(f"변환 시작... ({len(files)}개 파일)")
+        print(f"{'='*60}")
         
-        for i, file_path in enumerate(files, 1):
-            relative_path = file_path.relative_to(directory)
-            print(f"\n[{i}/{len(files)}] 처리 중: {relative_path}")
-            
-            if self.convert_to_utf8(str(file_path), force_convert=force_convert):
-                success_count += 1
-            else:
-                failed_files.append(str(relative_path))
+        if use_multiprocessing and len(files) > 1:
+            results = self._batch_convert_parallel(files, force_convert)
+        else:
+            results = self._batch_convert_sequential(files, directory, force_convert)
         
-        # 결과 요약
-        print(f"\n{'='*50}")
-        print(f"일괄 변환 완료!")
-        print(f"성공: {success_count}개")
-        print(f"실패: {len(failed_files)}개")
-        print(f"전체: {len(files)}개")
+        # 결과 분석 및 표시
+        end_time = time.time()
+        total_time = end_time - start_time
+        
+        success_count = sum(1 for r in results if r.success)
+        failed_files = [r for r in results if not r.success]
+        total_size = sum(r.file_size for r in results) / (1024 * 1024)  # MB
+        
+        print(f"\n{'='*60}")
+        print(f"🎉 일괄 변환 완료!")
+        print(f"{'='*60}")
+        print(f"✅ 성공: {success_count}개")
+        print(f"❌ 실패: {len(failed_files)}개") 
+        print(f"📄 전체: {len(files)}개")
+        print(f"⏱️  총 소요시간: {total_time:.2f}초")
+        print(f"📊 처리 속도: {len(files)/total_time:.1f}개/초")
+        print(f"💾 총 파일 크기: {total_size:.2f}MB")
+        
+        if total_size > 0:
+            print(f"🚀 처리량: {total_size/total_time:.2f}MB/초")
         
         if failed_files:
-            print(f"\n실패한 파일들:")
-            for failed_file in failed_files:
-                print(f"  - {failed_file}")
+            print(f"\n❌ 실패한 파일들:")
+            for result in failed_files:
+                relative_path = Path(result.file_path).name
+                print(f"  - {relative_path}: {result.error_message}")
+    
+    def _batch_convert_parallel(self, files: List[Path], force_convert: bool) -> List[ConversionResult]:
+        """
+        멀티프로세싱을 사용한 병렬 변환
+        """
+        file_paths = [str(f) for f in files]
+        results = []
+        
+        # 진행률 표시용 카운터
+        completed = threading.Event()
+        progress_counter = {'completed': 0, 'total': len(files)}
+        
+        def update_progress():
+            while not completed.is_set():
+                time.sleep(0.5)
+                print(f"\r진행률: {progress_counter['completed']}/{progress_counter['total']} "
+                      f"({progress_counter['completed']/progress_counter['total']*100:.1f}%)", end='', flush=True)
+        
+        # 진행률 표시 스레드 시작
+        progress_thread = threading.Thread(target=update_progress)
+        progress_thread.daemon = True
+        progress_thread.start()
+        
+        try:
+            with ProcessPoolExecutor(max_workers=self.max_workers) as executor:
+                # 작업 제출
+                future_to_path = {
+                    executor.submit(_convert_file_worker, path, force_convert): path 
+                    for path in file_paths
+                }
+                
+                # 결과 수집
+                for future in as_completed(future_to_path):
+                    result = future.result()
+                    results.append(result)
+                    progress_counter['completed'] += 1
+                    
+        finally:
+            completed.set()
+            progress_thread.join(timeout=1)
+            print()  # 줄바꿈
+            
+        return results
+    
+    def _batch_convert_sequential(self, files: List[Path], base_directory: Path, 
+                                force_convert: bool) -> List[ConversionResult]:
+        """
+        순차적 변환 (기존 방식)
+        """
+        results = []
+        
+        for i, file_path in enumerate(files, 1):
+            relative_path = file_path.relative_to(base_directory)
+            print(f"\n[{i}/{len(files)}] 처리 중: {relative_path}")
+            
+            start_time = time.time()
+            success = self.convert_to_utf8(str(file_path), force_convert=force_convert)
+            processing_time = time.time() - start_time
+            
+            file_size = os.path.getsize(str(file_path)) if os.path.exists(str(file_path)) else 0
+            
+            result = ConversionResult(
+                file_path=str(file_path),
+                success=success,
+                processing_time=processing_time,
+                file_size=file_size
+            )
+            results.append(result)
+        
+        return results
     
     def _find_files_recursive(self, directory: Path, file_extension: str, 
                             max_depth: int) -> list:
@@ -317,20 +470,104 @@ class EncodingConverter:
         return stats
 
 
+# 멀티프로세싱을 위한 독립 함수 (클래스 외부에 정의)
+def _convert_file_worker(file_path: str, force_convert: bool) -> ConversionResult:
+    """
+    멀티프로세싱 워커 함수
+    """
+    start_time = time.time()
+    
+    try:
+        # 임시 converter 인스턴스 생성
+        converter = EncodingConverter()
+        
+        # 파일 크기 확인
+        file_size = os.path.getsize(file_path)
+        
+        # UTF-8 빠른 검사
+        if converter.quick_utf8_check(file_path):
+            return ConversionResult(
+                file_path=file_path,
+                success=True,
+                original_encoding='utf-8',
+                confidence=1.0,
+                processing_time=time.time() - start_time,
+                file_size=file_size
+            )
+        
+        # 인코딩 감지
+        detected_encoding, confidence = converter.fast_detect_encoding(file_path)
+        
+        if not detected_encoding:
+            return ConversionResult(
+                file_path=file_path,
+                success=False,
+                error_message="인코딩을 감지할 수 없음",
+                processing_time=time.time() - start_time,
+                file_size=file_size
+            )
+        
+        # 신뢰도 확인 (강제 변환이 아닐 때만)
+        if not force_convert and confidence < 0.7:
+            return ConversionResult(
+                file_path=file_path,
+                success=False,
+                original_encoding=detected_encoding,
+                confidence=confidence,
+                error_message=f"신뢰도 부족 ({confidence:.2%})",
+                processing_time=time.time() - start_time,
+                file_size=file_size
+            )
+        
+        # 파일 변환
+        with open(file_path, 'r', encoding=detected_encoding, errors='replace') as file:
+            content = file.read()
+        
+        # 백업 생성
+        backup_path = f"{file_path}.backup"
+        shutil.copy2(file_path, backup_path)
+        
+        # UTF-8로 저장
+        with open(file_path, 'w', encoding='utf-8', newline='') as file:
+            file.write(content)
+        
+        return ConversionResult(
+            file_path=file_path,
+            success=True,
+            original_encoding=detected_encoding,
+            confidence=confidence,
+            processing_time=time.time() - start_time,
+            file_size=file_size
+        )
+        
+    except Exception as e:
+        return ConversionResult(
+            file_path=file_path,
+            success=False,
+            error_message=str(e),
+            processing_time=time.time() - start_time,
+            file_size=os.path.getsize(file_path) if os.path.exists(file_path) else 0
+        )
+
+
 def main():
     """메인 실행 함수"""
     converter = EncodingConverter()
     
+    # 시작 시 성능 정보 표시
+    print(f"💻 시스템 정보: CPU {mp.cpu_count()}코어, 사용할 프로세스: {converter.max_workers}개")
+    
     while True:
-        print("\n=== 텍스트 파일 인코딩 변환기 ===")
+        print("\n=== 텍스트 파일 인코딩 변환기 ⚡ (고성능 버전) ===")
         print("1. 단일 파일 변환")
         print("2. 디렉토리 일괄 변환 (현재 디렉토리만)")
         print("3. 디렉토리 재귀 변환 (하위 디렉토리 포함)")
         print("4. 인코딩만 확인")
         print("5. 디렉토리 통계 보기")
-        print("6. 종료")
+        print("6. 성능 설정 변경")
+        print("7. 종료")
         
-        choice = input("\n선택하세요 (1-6): ").strip()
+        choice = input("\n선택하세요 (1-7): ").strip()
         
         if choice == '1':
             file_path = input("파일 경로를 입력하세요: ").strip()
@@ -348,7 +585,12 @@ def main():
             force_input = input("신뢰도와 상관없이 강제 변환하시겠습니까? (y/N): ").lower()
             force_convert = force_input == 'y'
             
-            converter.batch_convert(dir_path, extension, recursive=False, force_convert=force_convert)
+            # 멀티프로세싱 여부 확인 (기본값: 사용)
+            mp_input = input("멀티프로세싱을 사용하시겠습니까? (Y/n): ").lower()
+            use_mp = mp_input != 'n'
+            
+            converter.batch_convert(dir_path, extension, recursive=False, 
+                                  force_convert=force_convert, use_multiprocessing=use_mp)
             
         elif choice == '3':
             dir_path = input("디렉토리 경로를 입력하세요: ").strip()
@@ -368,7 +610,12 @@ def main():
             force_input = input("신뢰도와 상관없이 강제 변환하시겠습니까? (y/N): ").lower()
             force_convert = force_input == 'y'
             
-            converter.batch_convert(dir_path, extension, recursive=True, max_depth=max_depth, force_convert=force_convert)
+            # 멀티프로세싱 여부 확인 (기본값: 사용)
+            mp_input = input("멀티프로세싱을 사용하시겠습니까? (Y/n): ").lower()
+            use_mp = mp_input != 'n'
+            
+            converter.batch_convert(dir_path, extension, recursive=True, max_depth=max_depth, 
+                                  force_convert=force_convert, use_multiprocessing=use_mp)
             
         elif choice == '4':
             file_path = input("파일 경로를 입력하세요: ").strip()
@@ -412,14 +659,97 @@ def main():
                     if convert_choice == 'y':
                         force_input = input("신뢰도와 상관없이 강제 변환하시겠습니까? (y/N): ").lower()
                         force_convert = force_input == 'y'
-                        converter.batch_convert(dir_path, extension, recursive=True, force_convert=force_convert)
+                        
+                        mp_input = input("멀티프로세싱을 사용하시겠습니까? (Y/n): ").lower()
+                        use_mp = mp_input != 'n'
+                        
+                        converter.batch_convert(dir_path, extension, recursive=True, 
+                                              force_convert=force_convert, use_multiprocessing=use_mp)
                 
         elif choice == '6':
+            print(f"\n⚙️  현재 성능 설정")
+            print(f"CPU 코어 수: {mp.cpu_count()}개")
+            print(f"사용 중인 프로세스 수: {converter.max_workers}개")
+            print(f"청크 크기: {converter.chunk_size:,} bytes")
+            print(f"대용량 파일 기준: {converter.large_file_threshold:,} bytes ({converter.large_file_threshold//1024//1024}MB)")
+            
+            print(f"\n설정을 변경하시겠습니까?")
+            change_choice = input("y/N: ").lower()
+            if change_choice == 'y':
+                # 프로세스 수 변경
+                workers_input = input(f"프로세스 수 (현재: {converter.max_workers}, 최대: {mp.cpu_count()}): ").strip()
+                if workers_input.isdigit():
+                    new_workers = min(int(workers_input), mp.cpu_count())
+                    converter.max_workers = max(1, new_workers)
+                    print(f"프로세스 수를 {converter.max_workers}개로 변경했습니다.")
+                
+                # 청크 크기 변경
+                chunk_input = input(f"청크 크기 (현재: {converter.chunk_size}, KB 단위): ").strip()
+                if chunk_input.isdigit():
+                    new_chunk = int(chunk_input) * 1024
+                    converter.chunk_size = max(1024, new_chunk)  # 최소 1KB
+                    print(f"청크 크기를 {converter.chunk_size:,} bytes로 변경했습니다.")
+                
+        elif choice == '7':
             print("프로그램을 종료합니다.")
             break
             
         else:
             print("잘못된 선택입니다. 다시 입력해주세요.")
+
+
+# 성능 테스트를 위한 추가 유틸리티
+def benchmark_conversion(directory_path: str, file_extension: str = ".txt") -> None:
+    """
+    변환 성능을 벤치마킹합니다.
+    """
+    converter = EncodingConverter()
+    directory = Path(directory_path)
+    
+    if not directory.exists():
+        print(f"디렉토리를 찾을 수 없습니다: {directory_path}")
+        return
+    
+    files = list(directory.rglob(f"*{file_extension}"))
+    if not files:
+        print(f"{file_extension} 파일을 찾을 수 없습니다.")
+        return
+    
+    print(f"🧪 성능 벤치마크 시작 ({len(files)}개 파일)")
+    print(f"{'='*60}")
+    
+    # 순차 처리 테스트
+    print("🔄 순차 처리 테스트...")
+    start_time = time.time()
+    results_seq = converter._batch_convert_sequential(files[:min(10, len(files))], directory, True)
+    seq_time = time.time() - start_time
+    
+    # 병렬 처리 테스트
+    print("⚡ 병렬 처리 테스트...")
+    start_time = time.time()
+    results_par = converter._batch_convert_parallel(files[:min(10, len(files))], True)
+    par_time = time.time() - start_time
+    
+    print(f"\n📊 벤치마크 결과:")
+    print(f"순차 처리: {seq_time:.2f}초")
+    print(f"병렬 처리: {par_time:.2f}초")
+    if par_time > 0:
+        speedup = seq_time / par_time
+        print(f"🚀 속도 향상: {speedup:.1f}배")
+
+
+# CLI 지원을 위한 추가 함수
+def parse_cli_args():
+    """CLI 인수 파싱 (향후 확장용)"""
+    import sys
+    if len(sys.argv) > 1:
+        if sys.argv[1] == '--benchmark':
+            if len(sys.argv) > 2:
+                benchmark_conversion(sys.argv[2])
+            else:
+                print("사용법: python script.py --benchmark <directory_path>")
+            return True
+    return False
 
 
 # 사용 예시
@@ -432,4 +762,6 @@ if __name__ == "__main__":
         print("다음 명령어로 설치해주세요: pip install chardet")
         exit(1)
     
-    main()
+    # CLI 인수 확인
+    if not parse_cli_args():
+        main()
