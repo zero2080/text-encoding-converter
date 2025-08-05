@@ -62,7 +62,7 @@ class EncodingConverter:
             return False
     
     def convert_to_utf8(self, input_path: str, output_path: Optional[str] = None, 
-                       backup: bool = True) -> bool:
+                       backup: bool = True, force_convert: bool = False) -> bool:
         """
         파일을 UTF-8 인코딩으로 변환합니다.
         
@@ -70,6 +70,7 @@ class EncodingConverter:
             input_path (str): 변환할 파일 경로
             output_path (Optional[str]): 출력 파일 경로 (None이면 원본 파일 덮어쓰기)
             backup (bool): 원본 파일 백업 여부
+            force_convert (bool): 신뢰도와 상관없이 강제 변환 여부
             
         Returns:
             bool: 변환 성공 여부
@@ -90,12 +91,15 @@ class EncodingConverter:
             print("인코딩을 감지할 수 없습니다.")
             return False
         
-        if confidence < 0.7:
-            print(f"인코딩 감지 신뢰도가 낮습니다 ({confidence:.2%}). 계속 진행하시겠습니까?")
+        # 강제 변환이 아닐 때만 신뢰도 확인
+        if not force_convert and confidence < 0.7:
+            print(f"⚠️  인코딩 감지 신뢰도가 낮습니다 ({confidence:.2%}). 계속 진행하시겠습니까?")
             user_input = input("y/N: ").lower()
             if user_input != 'y':
                 print("변환을 취소했습니다.")
                 return False
+        elif force_convert and confidence < 0.7:
+            print(f"🚀 강제 변환 모드: 신뢰도 {confidence:.2%}이지만 변환을 진행합니다.")
         
         try:
             # 원본 파일 읽기
@@ -116,17 +120,18 @@ class EncodingConverter:
             with open(output_path, 'w', encoding='utf-8', newline='') as file:
                 file.write(content)
             
-            print(f"UTF-8 변환 완료: {output_path}")
+            print(f"✅ UTF-8 변환 완료: {output_path}")
             print(f"원본 인코딩: {detected_encoding} → UTF-8")
             
             return True
             
         except Exception as e:
-            print(f"변환 중 오류 발생: {e}")
+            print(f"❌ 변환 중 오류 발생: {e}")
             return False
     
     def batch_convert(self, directory_path: str, file_extension: str = ".txt", 
-                     recursive: bool = False, max_depth: int = 10) -> None:
+                     recursive: bool = False, max_depth: int = 10, 
+                     force_convert: bool = False) -> None:
         """
         디렉토리 내의 모든 텍스트 파일을 UTF-8로 일괄 변환합니다.
         
@@ -135,6 +140,7 @@ class EncodingConverter:
             file_extension (str): 변환할 파일 확장자
             recursive (bool): 하위 디렉토리까지 재귀 탐색 여부
             max_depth (int): 최대 탐색 깊이 (재귀 시에만 적용)
+            force_convert (bool): 신뢰도와 상관없이 강제 변환 여부
         """
         directory = Path(directory_path)
         
@@ -158,6 +164,12 @@ class EncodingConverter:
         # 파일 목록 및 디렉토리 구조 표시
         self._display_file_structure(files, directory, recursive)
         
+        # 변환 모드 표시
+        mode_text = "🚀 강제 변환 모드" if force_convert else "🔍 일반 변환 모드"
+        print(f"\n{mode_text}")
+        if force_convert:
+            print("※ 인코딩 신뢰도와 상관없이 모든 파일을 변환합니다.")
+        
         # 사용자 확인
         print(f"\n총 {len(files)}개의 파일을 변환하시겠습니까?")
         user_input = input("y/N: ").lower()
@@ -173,7 +185,7 @@ class EncodingConverter:
             relative_path = file_path.relative_to(directory)
             print(f"\n[{i}/{len(files)}] 처리 중: {relative_path}")
             
-            if self.convert_to_utf8(str(file_path)):
+            if self.convert_to_utf8(str(file_path), force_convert=force_convert):
                 success_count += 1
             else:
                 failed_files.append(str(relative_path))
@@ -322,14 +334,21 @@ def main():
         
         if choice == '1':
             file_path = input("파일 경로를 입력하세요: ").strip()
-            converter.convert_to_utf8(file_path)
+            force_input = input("신뢰도와 상관없이 강제 변환하시겠습니까? (y/N): ").lower()
+            force_convert = force_input == 'y'
+            converter.convert_to_utf8(file_path, force_convert=force_convert)
             
         elif choice == '2':
             dir_path = input("디렉토리 경로를 입력하세요: ").strip()
             extension = input("파일 확장자를 입력하세요 (기본값: .txt): ").strip()
             if not extension:
                 extension = ".txt"
-            converter.batch_convert(dir_path, extension, recursive=False)
+            
+            # 강제 변환 여부 확인
+            force_input = input("신뢰도와 상관없이 강제 변환하시겠습니까? (y/N): ").lower()
+            force_convert = force_input == 'y'
+            
+            converter.batch_convert(dir_path, extension, recursive=False, force_convert=force_convert)
             
         elif choice == '3':
             dir_path = input("디렉토리 경로를 입력하세요: ").strip()
@@ -345,7 +364,11 @@ def main():
                 max_depth = 10
                 print("잘못된 입력입니다. 기본값 10을 사용합니다.")
             
-            converter.batch_convert(dir_path, extension, recursive=True, max_depth=max_depth)
+            # 강제 변환 여부 확인
+            force_input = input("신뢰도와 상관없이 강제 변환하시겠습니까? (y/N): ").lower()
+            force_convert = force_input == 'y'
+            
+            converter.batch_convert(dir_path, extension, recursive=True, max_depth=max_depth, force_convert=force_convert)
             
         elif choice == '4':
             file_path = input("파일 경로를 입력하세요: ").strip()
@@ -387,7 +410,9 @@ def main():
                     print(f"\n💡 {stats['non_utf8_files']}개 파일이 변환이 필요합니다.")
                     convert_choice = input("지금 일괄 변환하시겠습니까? (y/N): ").lower()
                     if convert_choice == 'y':
-                        converter.batch_convert(dir_path, extension, recursive=True)
+                        force_input = input("신뢰도와 상관없이 강제 변환하시겠습니까? (y/N): ").lower()
+                        force_convert = force_input == 'y'
+                        converter.batch_convert(dir_path, extension, recursive=True, force_convert=force_convert)
                 
         elif choice == '6':
             print("프로그램을 종료합니다.")
