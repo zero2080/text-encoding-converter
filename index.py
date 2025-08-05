@@ -8,6 +8,9 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 import time
 import threading
 from dataclasses import dataclass
+import logging
+from datetime import datetime
+import json
 
 @dataclass
 class ConversionResult:
@@ -33,6 +36,83 @@ class EncodingConverter:
         self.max_workers = max_workers or max(1, int(mp.cpu_count() * 0.75))
         self.chunk_size = 8192  # 인코딩 감지용 청크 크기
         self.large_file_threshold = 1024 * 1024  # 1MB 이상을 대용량 파일로 분류
+        
+        # 로그 설정
+        self.log_dir = Path("log")
+        self.backup_registry_file = self.log_dir / "backup_registry.json"
+        self._setup_logging()
+        
+    def _setup_logging(self):
+        """로깅 시스템 설정"""
+        # log 디렉토리 생성
+        self.log_dir.mkdir(exist_ok=True)
+        
+        # 날짜별 로그 파일명
+        today = datetime.now().strftime("%Y%m%d")
+        log_file = self.log_dir / f"encoding_converter_{today}.log"
+        
+        # 로거 설정
+        self.logger = logging.getLogger('EncodingConverter')
+        self.logger.setLevel(logging.INFO)
+        
+        # 기존 핸들러 제거 (중복 방지)
+        for handler in self.logger.handlers[:]:
+            self.logger.removeHandler(handler)
+        
+        # 파일 핸들러
+        file_handler = logging.FileHandler(log_file, encoding='utf-8')
+        file_handler.setLevel(logging.INFO)
+        
+        # 콘솔 핸들러 (선택적)
+        console_handler = logging.StreamHandler()
+        console_handler.setLevel(logging.WARNING)  # 콘솔에는 경고 이상만
+        
+        # 포맷터 설정
+        formatter = logging.Formatter(
+            '%(asctime)s - %(levelname)s - %(message)s',
+            datefmt='%Y-%m-%d %H:%M:%S'
+        )
+        file_handler.setFormatter(formatter)
+        console_handler.setFormatter(formatter)
+        
+        # 핸들러 추가
+        self.logger.addHandler(file_handler)
+        self.logger.addHandler(console_handler)
+        
+        # 시작 로그
+        self.logger.info("="*60)
+        self.logger.info("인코딩 변환기 시작")
+        self.logger.info(f"시스템 정보: CPU {mp.cpu_count()}코어, 프로세스 {self.max_workers}개 사용")
+        self.logger.info("="*60)
+    
+    def _load_backup_registry(self) -> dict:
+        """백업 레지스트리 로드"""
+        try:
+            if self.backup_registry_file.exists():
+                with open(self.backup_registry_file, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+        except Exception as e:
+            self.logger.error(f"백업 레지스트리 로드 실패: {e}")
+        return {}
+    
+    def _save_backup_registry(self, registry: dict):
+        """백업 레지스트리 저장"""
+        try:
+            with open(self.backup_registry_file, 'w', encoding='utf-8') as f:
+                json.dump(registry, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.logger.error(f"백업 레지스트리 저장 실패: {e}")
+    
+    def _register_backup(self, original_file: str, backup_file: str, original_encoding: str):
+        """백업 파일 등록"""
+        registry = self._load_backup_registry()
+        registry[original_file] = {
+            "backup_file": backup_file,
+            "original_encoding": original_encoding,
+            "backup_time": datetime.now().isoformat(),
+            "file_size": os.path.getsize(backup_file) if os.path.exists(backup_file) else 0
+        }
+        self._save_backup_registry(registry)
         
     def quick_utf8_check(self, file_path: str) -> bool:
         """
@@ -142,31 +222,46 @@ class EncodingConverter:
         Returns:
             bool: 변환 성공 여부
         """
+        self.logger.info(f"변환 시작: {input_path}")
+        
         if not os.path.exists(input_path):
-            print(f"파일을 찾을 수 없습니다: {input_path}")
+            error_msg = f"파일을 찾을 수 없습니다: {input_path}"
+            print(error_msg)
+            self.logger.error(error_msg)
             return False
         
         # 이미 UTF-8인지 확인
         if self.is_utf8(input_path):
-            print("파일이 이미 UTF-8 인코딩입니다.")
+            msg = "파일이 이미 UTF-8 인코딩입니다."
+            print(msg)
+            self.logger.info(f"{input_path}: {msg}")
             return True
         
         # 인코딩 감지
         detected_encoding, confidence = self.detect_encoding(input_path)
+        self.logger.info(f"{input_path}: 감지된 인코딩={detected_encoding}, 신뢰도={confidence:.2%}")
         
         if not detected_encoding:
-            print("인코딩을 감지할 수 없습니다.")
+            error_msg = "인코딩을 감지할 수 없습니다."
+            print(error_msg)
+            self.logger.error(f"{input_path}: {error_msg}")
             return False
         
         # 강제 변환이 아닐 때만 신뢰도 확인
         if not force_convert and confidence < 0.7:
-            print(f"⚠️  인코딩 감지 신뢰도가 낮습니다 ({confidence:.2%}). 계속 진행하시겠습니까?")
+            warning_msg = f"⚠️  인코딩 감지 신뢰도가 낮습니다 ({confidence:.2%}). 계속 진행하시겠습니까?"
+            print(warning_msg)
+            self.logger.warning(f"{input_path}: 낮은 신뢰도 {confidence:.2%}")
             user_input = input("y/N: ").lower()
             if user_input != 'y':
-                print("변환을 취소했습니다.")
+                msg = "변환을 취소했습니다."
+                print(msg)
+                self.logger.info(f"{input_path}: {msg}")
                 return False
         elif force_convert and confidence < 0.7:
-            print(f"🚀 강제 변환 모드: 신뢰도 {confidence:.2%}이지만 변환을 진행합니다.")
+            msg = f"🚀 강제 변환 모드: 신뢰도 {confidence:.2%}이지만 변환을 진행합니다."
+            print(msg)
+            self.logger.info(f"{input_path}: 강제 변환 모드, 신뢰도={confidence:.2%}")
         
         try:
             # 원본 파일 읽기
@@ -178,22 +273,32 @@ class EncodingConverter:
                 output_path = input_path
                 
             # 백업 생성
+            backup_path = None
             if backup and output_path == input_path:
                 backup_path = f"{input_path}.backup"
                 shutil.copy2(input_path, backup_path)
                 print(f"백업 파일 생성: {backup_path}")
+                self.logger.info(f"백업 생성: {backup_path}")
+                
+                # 백업 레지스트리에 등록
+                self._register_backup(input_path, backup_path, detected_encoding)
             
             # UTF-8로 저장
             with open(output_path, 'w', encoding='utf-8', newline='') as file:
                 file.write(content)
             
-            print(f"✅ UTF-8 변환 완료: {output_path}")
-            print(f"원본 인코딩: {detected_encoding} → UTF-8")
+            success_msg = f"✅ UTF-8 변환 완료: {output_path}"
+            encoding_msg = f"원본 인코딩: {detected_encoding} → UTF-8"
+            print(success_msg)
+            print(encoding_msg)
+            self.logger.info(f"{input_path}: 변환 성공, {detected_encoding} → UTF-8")
             
             return True
             
         except Exception as e:
-            print(f"❌ 변환 중 오류 발생: {e}")
+            error_msg = f"❌ 변환 중 오류 발생: {e}"
+            print(error_msg)
+            self.logger.error(f"{input_path}: 변환 실패 - {e}")
             return False
     
     def batch_convert(self, directory_path: str, file_extension: str = ".txt", 
@@ -210,10 +315,15 @@ class EncodingConverter:
             force_convert (bool): 신뢰도와 상관없이 강제 변환 여부
             use_multiprocessing (bool): 멀티프로세싱 사용 여부
         """
+        self.logger.info(f"일괄 변환 시작: {directory_path}")
+        self.logger.info(f"설정: 확장자={file_extension}, 재귀={recursive}, 강제변환={force_convert}, 멀티프로세싱={use_multiprocessing}")
+        
         directory = Path(directory_path)
         
         if not directory.exists():
-            print(f"디렉토리를 찾을 수 없습니다: {directory_path}")
+            error_msg = f"디렉토리를 찾을 수 없습니다: {directory_path}"
+            print(error_msg)
+            self.logger.error(error_msg)
             return
         
         start_time = time.time()
@@ -226,9 +336,13 @@ class EncodingConverter:
             print("현재 디렉토리에서만 파일 검색 중...")
             files = list(directory.glob(f"*{file_extension}"))
         
+        self.logger.info(f"파일 검색 완료: {len(files)}개 파일 발견")
+        
         if not files:
             search_scope = "하위 디렉토리를 포함하여" if recursive else "현재 디렉토리에서"
-            print(f"{search_scope} {file_extension} 파일을 찾을 수 없습니다.")
+            msg = f"{search_scope} {file_extension} 파일을 찾을 수 없습니다."
+            print(msg)
+            self.logger.info(msg)
             return
         
         # 파일 목록 및 디렉토리 구조 표시
@@ -245,13 +359,16 @@ class EncodingConverter:
         print(f"\n총 {len(files)}개의 파일을 변환하시겠습니까?")
         user_input = input("y/N: ").lower()
         if user_input != 'y':
-            print("변환을 취소했습니다.")
+            msg = "변환을 취소했습니다."
+            print(msg)
+            self.logger.info(msg)
             return
         
         # 변환 실행 (멀티프로세싱 또는 순차 처리)
         print(f"\n{'='*60}")
         print(f"변환 시작... ({len(files)}개 파일)")
         print(f"{'='*60}")
+        self.logger.info(f"변환 실행 시작: {len(files)}개 파일")
         
         if use_multiprocessing and len(files) > 1:
             results = self._batch_convert_parallel(files, force_convert)
@@ -279,11 +396,24 @@ class EncodingConverter:
         if total_size > 0:
             print(f"🚀 처리량: {total_size/total_time:.2f}MB/초")
         
+        # 로그에 상세 결과 기록
+        self.logger.info(f"일괄 변환 완료: 성공={success_count}, 실패={len(failed_files)}, 소요시간={total_time:.2f}초")
+        
+        # 성공한 변환들을 백업 레지스트리에 등록
+        if success_count > 0:
+            for result in results:
+                if result.success and result.original_encoding != 'utf-8':
+                    backup_path = f"{result.file_path}.backup"
+                    if os.path.exists(backup_path):
+                        self._register_backup(result.file_path, backup_path, result.original_encoding or 'unknown')
+            self.logger.info(f"백업 레지스트리에 {success_count}개 파일 등록 완료")
+        
         if failed_files:
             print(f"\n❌ 실패한 파일들:")
             for result in failed_files:
                 relative_path = Path(result.file_path).name
                 print(f"  - {relative_path}: {result.error_message}")
+                self.logger.error(f"변환 실패: {result.file_path} - {result.error_message}")
     
     def _batch_convert_parallel(self, files: List[Path], force_convert: bool) -> List[ConversionResult]:
         """
@@ -425,7 +555,329 @@ class EncodingConverter:
             for dir_name, count in sorted(dir_stats.items()):
                 print(f"  📁 {dir_name}: {count}개 파일")
     
+    def restore_from_backup(self, directory_path: str = None, 
+                           target_file: str = None, restore_all: bool = False) -> None:
+        """
+        백업 파일에서 원상복구합니다.
+        
+        Args:
+            directory_path (str): 복구할 디렉토리 경로
+            target_file (str): 특정 파일만 복구
+            restore_all (bool): 모든 백업 파일 복구
+        """
+        self.logger.info("백업 복구 시작")
+        registry = self._load_backup_registry()
+        
+        if not registry:
+            print("복구할 백업 파일이 없습니다.")
+            self.logger.info("복구할 백업 파일 없음")
+            return
+        
+        # 복구 대상 파일 필터링
+        candidates = {}
+        
+        if target_file:
+            # 특정 파일 복구
+            abs_target = os.path.abspath(target_file)
+            for orig_file, backup_info in registry.items():
+                if os.path.abspath(orig_file) == abs_target:
+                    candidates[orig_file] = backup_info
+        elif directory_path:
+            # 디렉토리 내 파일들 복구
+            abs_dir = os.path.abspath(directory_path)
+            for orig_file, backup_info in registry.items():
+                if os.path.abspath(orig_file).startswith(abs_dir):
+                    candidates[orig_file] = backup_info
+        elif restore_all:
+            # 모든 백업 파일 복구
+            candidates = registry.copy()
+        
+        if not candidates:
+            print("복구할 백업 파일을 찾을 수 없습니다.")
+            self.logger.info("복구 대상 파일 없음")
+            return
+        
+        # 복구 가능한 파일 목록 표시
+        valid_candidates = {}
+        print(f"\n📋 복구 가능한 파일 목록:")
+        print(f"{'='*60}")
+        
+        for i, (orig_file, backup_info) in enumerate(candidates.items(), 1):
+            backup_file = backup_info['backup_file']
+            backup_time = backup_info.get('backup_time', '알 수 없음')
+            original_encoding = backup_info.get('original_encoding', '알 수 없음')
+            
+            # 백업 파일 존재 확인
+            if os.path.exists(backup_file):
+                valid_candidates[str(i)] = (orig_file, backup_info)
+                print(f"{i:2d}. {orig_file}")
+                print(f"    백업시간: {backup_time}")
+                print(f"    원본인코딩: {original_encoding}")
+                print(f"    백업파일: {backup_file}")
+                print()
+            else:
+                self.logger.warning(f"백업 파일 없음: {backup_file}")
+        
+        if not valid_candidates:
+            print("❌ 유효한 백업 파일이 없습니다.")
+            self.logger.error("유효한 백업 파일 없음")
+            return
+        
+        # 사용자 선택
+        if not restore_all and not target_file:
+            print("복구할 파일을 선택하세요:")
+            print("a) 모든 파일 복구")
+            print("q) 취소")
+            print("숫자) 특정 파일 복구")
+            
+            choice = input("\n선택: ").strip().lower()
+            
+            if choice == 'q':
+                print("복구를 취소했습니다.")
+                self.logger.info("사용자가 복구 취소")
+                return
+            elif choice == 'a':
+                selected_files = valid_candidates
+            elif choice in valid_candidates:
+                selected_files = {choice: valid_candidates[choice]}
+            else:
+                print("❌ 잘못된 선택입니다.")
+                return
+        else:
+            selected_files = valid_candidates
+        
+        # 복구 실행
+        print(f"\n🔄 복구 시작...")
+        success_count = 0
+        failed_files = []
+        
+        for key, (orig_file, backup_info) in selected_files.items():
+            backup_file = backup_info['backup_file']
+            original_encoding = backup_info.get('original_encoding', '알 수 없음')
+            
+            try:
+                # 현재 파일을 임시 백업 (복구 실패 시 롤백용)
+                temp_backup = f"{orig_file}.restore_temp"
+                if os.path.exists(orig_file):
+                    shutil.copy2(orig_file, temp_backup)
+                
+                # 백업에서 복구
+                shutil.copy2(backup_file, orig_file)
+                
+                # 임시 백업 삭제
+                if os.path.exists(temp_backup):
+                    os.remove(temp_backup)
+                
+                print(f"✅ 복구 완료: {orig_file}")
+                self.logger.info(f"복구 성공: {orig_file} (인코딩: {original_encoding})")
+                success_count += 1
+                
+                # 레지스트리에서 제거 (선택사항)
+                # del registry[orig_file]
+                
+            except Exception as e:
+                # 실패 시 롤백
+                if os.path.exists(temp_backup):
+                    shutil.copy2(temp_backup, orig_file)
+                    os.remove(temp_backup)
+                
+                error_msg = f"❌ 복구 실패: {orig_file} - {e}"
+                print(error_msg)
+                self.logger.error(f"복구 실패: {orig_file} - {e}")
+                failed_files.append(orig_file)
+        
+        # 결과 요약
+        print(f"\n{'='*50}")
+        print(f"🎉 복구 완료!")
+        print(f"✅ 성공: {success_count}개")
+        print(f"❌ 실패: {len(failed_files)}개")
+        
+        if failed_files:
+            print(f"\n❌ 실패한 파일들:")
+            for failed_file in failed_files:
+                print(f"  - {failed_file}")
+        
+        self.logger.info(f"복구 완료: 성공 {success_count}개, 실패 {len(failed_files)}개")
+    
+    def list_backup_files(self, directory_path: str = None) -> None:
+        """
+        백업 파일 목록을 표시합니다.
+        
+        Args:
+            directory_path (str): 특정 디렉토리의 백업만 표시
+        """
+        registry = self._load_backup_registry()
+        
+        if not registry:
+            print("백업 파일이 없습니다.")
+            return
+        
+        # 필터링
+        if directory_path:
+            abs_dir = os.path.abspath(directory_path)
+            filtered_registry = {
+                orig_file: backup_info 
+                for orig_file, backup_info in registry.items()
+                if os.path.abspath(orig_file).startswith(abs_dir)
+            }
+        else:
+            filtered_registry = registry
+        
+        if not filtered_registry:
+            print(f"'{directory_path}' 디렉토리에 백업 파일이 없습니다.")
+            return
+        
+        print(f"\n📋 백업 파일 목록:")
+        print(f"{'='*80}")
+        
+        total_size = 0
+        valid_count = 0
+        
+        for orig_file, backup_info in filtered_registry.items():
+            backup_file = backup_info['backup_file']
+            backup_time = backup_info.get('backup_time', '알 수 없음')
+            original_encoding = backup_info.get('original_encoding', '알 수 없음')
+            file_size = backup_info.get('file_size', 0)
+            
+            status = "✅ 존재" if os.path.exists(backup_file) else "❌ 없음"
+            if os.path.exists(backup_file):
+                valid_count += 1
+                total_size += file_size
+            
+            print(f"원본: {orig_file}")
+            print(f"백업: {backup_file} [{status}]")
+            print(f"시간: {backup_time}")
+            print(f"인코딩: {original_encoding}")
+            print(f"크기: {file_size:,} bytes")
+            print("-" * 80)
+        
+        print(f"\n📊 통계:")
+        print(f"전체 백업: {len(filtered_registry)}개")
+        print(f"유효 백업: {valid_count}개")
+        print(f"총 크기: {total_size:,} bytes ({total_size/1024/1024:.2f} MB)")
+    
+    def cleanup_backup_files(self, directory_path: str = None, older_than_days: int = 30) -> None:
+        """
+        오래된 백업 파일을 정리합니다.
+        
+        Args:
+            directory_path (str): 정리할 디렉토리
+            older_than_days (int): 며칠 이전 백업 삭제
+        """
+        registry = self._load_backup_registry()
+        
+        if not registry:
+            print("정리할 백업 파일이 없습니다.")
+            return
+        
+        cutoff_time = datetime.now().timestamp() - (older_than_days * 24 * 3600)
+        cleanup_candidates = []
+        
+        for orig_file, backup_info in registry.items():
+            # 디렉토리 필터링
+            if directory_path:
+                abs_dir = os.path.abspath(directory_path)
+                if not os.path.abspath(orig_file).startswith(abs_dir):
+                    continue
+            
+            # 날짜 확인
+            backup_time_str = backup_info.get('backup_time')
+            if backup_time_str:
+                try:
+                    backup_time = datetime.fromisoformat(backup_time_str).timestamp()
+                    if backup_time < cutoff_time:
+                        cleanup_candidates.append((orig_file, backup_info))
+                except:
+                    pass
+        
+        if not cleanup_candidates:
+            print(f"{older_than_days}일 이전의 백업 파일이 없습니다.")
+            return
+        
+        print(f"\n🧹 {older_than_days}일 이전 백업 파일 정리:")
+        print(f"{'='*60}")
+        
+        for orig_file, backup_info in cleanup_candidates:
+            backup_file = backup_info['backup_file']
+            backup_time = backup_info.get('backup_time', '알 수 없음')
+            print(f"  - {backup_file} ({backup_time})")
+        
+        confirm = input(f"\n{len(cleanup_candidates)}개 파일을 삭제하시겠습니까? (y/N): ")
+        if confirm.lower() != 'y':
+            print("정리를 취소했습니다.")
+            return
+        
+        # 정리 실행
+        deleted_count = 0
+        for orig_file, backup_info in cleanup_candidates:
+            backup_file = backup_info['backup_file']
+            try:
+                if os.path.exists(backup_file):
+                    os.remove(backup_file)
+                    deleted_count += 1
+                
+                # 레지스트리에서 제거
+                del registry[orig_file]
+                
+            except Exception as e:
+                self.logger.error(f"백업 파일 삭제 실패: {backup_file} - {e}")
+        
+        # 레지스트리 저장
+        self._save_backup_registry(registry)
+        
+        print(f"✅ {deleted_count}개 백업 파일을 정리했습니다.")
+        self.logger.info(f"백업 정리 완료: {deleted_count}개 파일 삭제")
+    
     def get_directory_stats(self, directory_path: str, file_extension: str = ".txt") -> dict:
+        """
+        디렉토리의 파일 통계를 반환합니다.
+        
+        Args:
+            directory_path (str): 분석할 디렉토리 경로
+            file_extension (str): 대상 파일 확장자
+            
+        Returns:
+            dict: 통계 정보
+        """
+        directory = Path(directory_path)
+        
+        if not directory.exists():
+            return {"error": "디렉토리를 찾을 수 없습니다"}
+        
+        stats = {
+            "total_files": 0,
+            "utf8_files": 0,
+            "non_utf8_files": 0,
+            "directories": set(),
+            "encodings": {}
+        }
+        
+        # 재귀적으로 모든 파일 검색
+        files = self._find_files_recursive(directory, file_extension, 10)
+        stats["total_files"] = len(files)
+        
+        self.logger.info(f"디렉토리 통계 분석 시작: {directory_path} ({len(files)}개 파일)")
+        
+        for file_path in files:
+            # 디렉토리 추가
+            try:
+                relative_dir = str(file_path.parent.relative_to(directory))
+                stats["directories"].add(relative_dir)
+            except ValueError:
+                pass
+            
+            # 인코딩 확인
+            if self.is_utf8(str(file_path)):
+                stats["utf8_files"] += 1
+            else:
+                stats["non_utf8_files"] += 1
+                encoding, _ = self.fast_detect_encoding(str(file_path))
+                if encoding:
+                    stats["encodings"][encoding] = stats["encodings"].get(encoding, 0) + 1
+        
+        stats["directories"] = len(stats["directories"])
+        self.logger.info(f"통계 분석 완료: UTF-8={stats['utf8_files']}, 변환필요={stats['non_utf8_files']}")
+        return stats
         """
         디렉토리의 파일 통계를 반환합니다.
         
@@ -531,6 +983,7 @@ def _convert_file_worker(file_path: str, force_convert: bool) -> ConversionResul
         with open(file_path, 'w', encoding='utf-8', newline='') as file:
             file.write(content)
         
+        # 백업 등록 (멀티프로세싱에서는 레지스트리 직접 조작이 어려우므로 결과에만 포함)
         return ConversionResult(
             file_path=file_path,
             success=True,
@@ -556,6 +1009,7 @@ def main():
     
     # 시작 시 성능 정보 표시
     print(f"💻 시스템 정보: CPU {mp.cpu_count()}코어, 사용할 프로세스: {converter.max_workers}개")
+    print(f"📁 로그 디렉토리: {converter.log_dir.absolute()}")
     
     while True:
         print("\n=== 텍스트 파일 인코딩 변환기 ⚡ (고성능 버전) ===")
@@ -565,9 +1019,13 @@ def main():
         print("4. 인코딩만 확인")
         print("5. 디렉토리 통계 보기")
         print("6. 성능 설정 변경")
-        print("7. 종료")
+        print("7. 백업 파일에서 복구")
+        print("8. 백업 파일 목록 보기")
+        print("9. 백업 파일 정리")
+        print("10. 로그 파일 보기")
+        print("11. 종료")
         
-        choice = input("\n선택하세요 (1-7): ").strip()
+        choice = input("\n선택하세요 (1-11): ").strip()
         
         if choice == '1':
             file_path = input("파일 경로를 입력하세요: ").strip()
@@ -689,9 +1147,90 @@ def main():
                     new_chunk = int(chunk_input) * 1024
                     converter.chunk_size = max(1024, new_chunk)  # 최소 1KB
                     print(f"청크 크기를 {converter.chunk_size:,} bytes로 변경했습니다.")
-                
+        
         elif choice == '7':
+            print("\n🔄 백업 파일에서 복구")
+            print("1. 특정 파일 복구")
+            print("2. 디렉토리 내 모든 백업 복구")
+            print("3. 전체 백업 복구")
+            
+            restore_choice = input("선택하세요 (1-3): ").strip()
+            
+            if restore_choice == '1':
+                file_path = input("복구할 파일 경로를 입력하세요: ").strip()
+                converter.restore_from_backup(target_file=file_path)
+            elif restore_choice == '2':
+                dir_path = input("복구할 디렉토리 경로를 입력하세요: ").strip()
+                converter.restore_from_backup(directory_path=dir_path)
+            elif restore_choice == '3':
+                confirm = input("⚠️  모든 백업 파일을 복구하시겠습니까? (y/N): ").lower()
+                if confirm == 'y':
+                    converter.restore_from_backup(restore_all=True)
+                else:
+                    print("복구를 취소했습니다.")
+            else:
+                print("잘못된 선택입니다.")
+        
+        elif choice == '8':
+            print("\n📋 백업 파일 목록")
+            dir_input = input("특정 디렉토리만 보시겠습니까? (엔터: 전체): ").strip()
+            directory_path = dir_input if dir_input else None
+            converter.list_backup_files(directory_path)
+        
+        elif choice == '9':
+            print("\n🧹 백업 파일 정리")
+            dir_input = input("정리할 디렉토리 (엔터: 전체): ").strip()
+            directory_path = dir_input if dir_input else None
+            
+            days_input = input("몇 일 이전 백업을 삭제하시겠습니까? (기본값: 30): ").strip()
+            try:
+                older_than_days = int(days_input) if days_input else 30
+            except ValueError:
+                older_than_days = 30
+                print("잘못된 입력입니다. 기본값 30일을 사용합니다.")
+            
+            converter.cleanup_backup_files(directory_path, older_than_days)
+        
+        elif choice == '10':
+            print("\n📄 로그 파일 보기")
+            log_files = list(converter.log_dir.glob("*.log"))
+            
+            if not log_files:
+                print("로그 파일이 없습니다.")
+            else:
+                print(f"로그 파일 목록 ({converter.log_dir}):")
+                for i, log_file in enumerate(sorted(log_files), 1):
+                    size = log_file.stat().st_size
+                    modified = datetime.fromtimestamp(log_file.stat().st_mtime)
+                    print(f"{i:2d}. {log_file.name} ({size:,} bytes, {modified.strftime('%Y-%m-%d %H:%M')})")
+                
+                try:
+                    choice_num = int(input("\n보고 싶은 로그 번호 (0: 최신): "))
+                    if choice_num == 0:
+                        selected_log = max(log_files, key=lambda f: f.stat().st_mtime)
+                    else:
+                        selected_log = sorted(log_files)[choice_num - 1]
+                    
+                    lines_input = input("마지막 몇 줄을 보시겠습니까? (기본값: 50): ").strip()
+                    lines = int(lines_input) if lines_input else 50
+                    
+                    print(f"\n{'='*60}")
+                    print(f"📄 {selected_log.name} (마지막 {lines}줄)")
+                    print(f"{'='*60}")
+                    
+                    with open(selected_log, 'r', encoding='utf-8') as f:
+                        all_lines = f.readlines()
+                        for line in all_lines[-lines:]:
+                            print(line.rstrip())
+                            
+                except (ValueError, IndexError):
+                    print("잘못된 선택입니다.")
+                except Exception as e:
+                    print(f"로그 읽기 오류: {e}")
+                
+        elif choice == '11':
             print("프로그램을 종료합니다.")
+            converter.logger.info("프로그램 종료")
             break
             
         else:
